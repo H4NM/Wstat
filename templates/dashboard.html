@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>WorldStatus · Säkerhetsöversikt</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+<script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body><main>
+{% if not db_ready %}<div class="notice">Initiera databasen med <code>python collect.py init</code>, kör sedan <code>python collect.py fetch</code>.</div>{% endif %}
+<div class="workspace">
+<section class="vulnerabilities" aria-label="Sårbarheter">
+<div class="metrics">{% for label in ['Idag', 'Denna månad', 'Detta år'] %}<div><span>{{ label }}</span><strong>{{ '{:,}'.format(metrics[loop.index0]) }}</strong></div>{% endfor %}</div>
+<div class="panel cve-panel">
+<div class="cve-list">{% for cve in cves %}<article class="cve-row {{ 'matched' if cve.matches }}"><div class="score {{ 'critical' if cve.cvss is not none and cve.cvss >= 9 else 'high' if cve.cvss is not none and cve.cvss >= 7 else 'moderate' }}"><strong>{{ '%.1f'|format(cve.cvss) if cve.cvss is not none else '—' }}</strong></div><div class="cve-content"><div class="cve-meta"><span>{{ cve.cve_id or 'SÅRBARHET' }}</span><time title="{{ cve.published }}">{{ cve.published|relative }}</time></div>{% if cve.link %}<a href="{{ cve.link }}" target="_blank" rel="noopener noreferrer" class="entry-title">{{ cve.title|cve_title(cve.cve_id) }}</a>{% else %}<span class="entry-title">{{ cve.title|cve_title(cve.cve_id) }}</span>{% endif %}{% if cve.matches %}<div class="match-label">⚑ {{ cve.matches|join(' · ') }}</div>{% endif %}</div></article>{% else %}<div class="empty"><div class="empty-icon">⌁</div><h3>Inväntar sårbarheter</h3><p>Publicerade sårbarheter visas efter den första lyckade hämtningen.</p><code>python collect.py fetch</code></div>{% endfor %}</div>
+</div></section>
+<section class="intelligence panel" aria-labelledby="intel-title">
+<div class="panel-heading"><h2 id="intel-title">Nyheter</h2></div>
+<div class="table-scroll"><table aria-label="Senaste nyheterna"><tbody>{% for item in news %}<tr><td><div class="news-meta"><img class="source-icon" src="{{ item.source_icon }}" alt="" width="24" height="24" referrerpolicy="no-referrer" data-fallback="{{ url_for('static', filename='source-fallback.svg') }}"><span>{{ item.source_name }}</span></div>{% if item.link %}<a class="news-title" href="{{ item.link }}" target="_blank" rel="noopener noreferrer">{{ item.title }}</a>{% else %}<span class="news-title">{{ item.title }}</span>{% endif %}</td><td class="published"><time title="{{ item.published }}">{{ item.published|relative }}</time>{% if item.timestamp_inferred %}<small>Först observerad</small>{% endif %}</td></tr>{% else %}<tr><td colspan="2"><div class="empty"><h3>Inväntar nyheter</h3><p>Nyheter visas efter nästa lyckade hämtning.</p></div></td></tr>{% endfor %}</tbody></table></div></section>
+</div></main></body></html>

@@ -1,0 +1,13 @@
+https://cvefeed.io/rssfeed/severity/high.xml
+https://www.nist.gov/blogs/cybersecurity-insights/rss.xml
+https://www.cert.se/feed.rss
+https://researchcenter.paloaltonetworks.com/feed/
+https://isc.sans.edu/rssfeed_full.xml
+https://krebsonsecurity.com/feed/
+https://www.darkreading.com/rss.xml
+https://www.welivesecurity.com/en/rss/feed/
+https://blog.cloudflare.com/rss/
+https://cloudsecurityalliance.org/blog/feed
+https://cloudblog.withgoogle.com/products/identity-security/rss/
+https://www.recordedfuture.com/feed/
+https://www.bleepingcomputer.com/feed/
