@@ -41,12 +41,39 @@ class NvdTests(unittest.TestCase):
             row = db.execute('SELECT * FROM cve_scores').fetchone()
             self.assertEqual(row['score'], 9.8)
             self.assertEqual(row['source'], 'nvd@nist.gov')
+            self.assertEqual(db.execute('SELECT cvss FROM entries').fetchone()[0], 9.8)
             db.execute("UPDATE cve_scores SET checked_at='2000-01-01'"); db.commit()
             with patch('nvd.requests.get', side_effect=requests.ConnectionError):
                 self.assertEqual(enrich(db), 1)
             row = db.execute('SELECT * FROM cve_scores').fetchone()
             self.assertEqual(row['score'], 9.8)
             self.assertIsNotNone(row['error'])
+            self.assertEqual(db.execute('SELECT cvss FROM entries').fetchone()[0], 9.8)
+            db.execute("UPDATE cve_scores SET checked_at='2000-01-01'")
+            response.json.return_value = {'vulnerabilities': []}
+            with patch('nvd.requests.get', return_value=response):
+                self.assertEqual(enrich(db), 0)
+            self.assertIsNone(db.execute('SELECT cvss FROM entries').fetchone()[0])
+            db.close()
+
+    def test_malformed_or_mismatched_response_preserves_score(self):
+        cve_id = 'CVE-2026-12345'
+        with tempfile.TemporaryDirectory() as directory:
+            db = connect(True, Path(directory) / 'test.db')
+            db.execute("INSERT INTO feeds(url,name,kind) VALUES('https://example.com','CVE','cve')")
+            db.execute("INSERT INTO entries(feed_id,uid,title,link,published,cve_id) VALUES(1,'id','Test','','2026-01-01',?)", (cve_id,))
+            db.execute("INSERT INTO cve_scores(cve_id,score,checked_at) VALUES(?,9.8,'2000-01-01')", (cve_id,))
+            for payload in (
+                [], {'vulnerabilities': [{}]}, {'vulnerabilities': [{'cve': {'id': 'CVE-2026-1000'}}]},
+                {'vulnerabilities': [{'cve': {'id': cve_id, 'metrics': {'cvssMetricV31': [None]}}}]},
+            ):
+                with self.subTest(payload=payload), patch('nvd.requests.get') as lookup:
+                    db.execute("UPDATE cve_scores SET checked_at='2000-01-01'")
+                    lookup.return_value.json.return_value = payload
+                    self.assertEqual(enrich(db), 1)
+                    score, error = db.execute('SELECT score,error FROM cve_scores').fetchone()
+                    self.assertEqual(score, 9.8)
+                    self.assertTrue(error)
             db.close()
 
     def test_unscored_response_is_cached_as_pending(self):
@@ -79,6 +106,7 @@ class BulkNvdTests(unittest.TestCase):
                 self.assertEqual(enrich(db), 0)
                 self.assertEqual([call.args[0] for call in load.call_args_list], ['modified', '2025'])
                 api.assert_not_called()
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM entries WHERE cvss=9.8').fetchone()[0], 2)
             self.assertEqual(db.execute('SELECT COUNT(*) FROM cve_scores WHERE score=9.8').fetchone()[0], 2)
             self.assertIsNone(db.execute("SELECT score FROM cve_scores WHERE cve_id='CVE-2025-12346'").fetchone()[0])
             with patch('nvd.load_snapshot') as load:
@@ -95,6 +123,20 @@ class BulkNvdTests(unittest.TestCase):
             with patch('nvd.load_snapshot', side_effect=requests.ConnectionError):
                 self.assertEqual(enrich_bulk(db, [{'cve_id': 'CVE-2026-12345'}, {'cve_id': 'CVE-2026-12346'}]), 1)
             self.assertEqual(db.execute("SELECT score FROM cve_scores WHERE cve_id='CVE-2026-12345'").fetchone()[0], 9.8)
+            db.close()
+
+    def test_partial_year_failure_marks_only_unresolved_ids(self):
+        from nvd import enrich_bulk
+
+        saved, pending = 'CVE-2026-1234', 'CVE-2026-1235'
+        records = [{'cve': {'id': saved, 'metrics': {'cvssMetricV31': [metric()]}}}, None]
+        with tempfile.TemporaryDirectory() as directory:
+            db = connect(True, Path(directory) / 'test.db')
+            with patch('nvd.load_snapshot', side_effect=[[], records]):
+                self.assertEqual(enrich_bulk(db, [{'cve_id': saved}, {'cve_id': pending}]), 1)
+            rows = db.execute('SELECT score,error FROM cve_scores ORDER BY cve_id').fetchall()
+            self.assertEqual(tuple(rows[0]), (9.8, None))
+            self.assertTrue(rows[1]['error'])
             db.close()
 
     def test_snapshot_checksum_and_disk_cache(self):

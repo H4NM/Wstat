@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 import feedparser
 import requests
 from storage import ROOT, connect
-from nvd import enrich
+from nvd import enrich, find_cve_id
 from icons import cache_icons
 
 
@@ -29,16 +29,21 @@ def safe_url(value):
 
 
 def extract_score(entry):
-    # Prefer structured RSS extension fields; never interpret a CVE year as a score.
+    number = r'(10(?:\.0+)?|[0-9](?:\.[0-9]+)?)'
+    severity = r'\((?:critical|high|medium|low|none)\)'
     for key, value in entry.items():
-        if 'cvss' in key.lower() and 'vector' not in key.lower():
-            match = re.search(r'(?<![\d.])(10(?:\.0)?|[0-9](?:\.\d+)?)(?![\d.])', str(value))
+        field = key.lower()
+        if 'cvss' in field and not any(part in field for part in ('vector', 'version')):
+            match = re.fullmatch(rf'\s*{number}(?:\s*/\s*10)?(?:\s*{severity})?\s*', str(value), re.I)
             if match:
                 return float(match.group(1))
-    raw = ' '.join(str(entry.get(k, '')) for k in ('title', 'summary', 'description'))
-    text = clean(raw)
-    patterns = [r'CVSS(?:\s*v?\d(?:\.\d)?)?(?:\s*(?:base\s*)?score)?\s*[:=\-]?\s*(10(?:\.0)?|[0-9](?:\.\d+)?)\b',
-                r'\b(10\.0|[0-9]\.\d+)\s*(?:/\s*10|\((?:CRITICAL|HIGH|MEDIUM|LOW)\))']
+    text = clean(' '.join(str(entry.get(k, '')) for k in ('title', 'summary', 'description')))
+    # Require a separator after a version so "CVSS 10.0" is one score.
+    version = r'(?:\s*v?[234](?:\.[0-9]+)?(?=\s|:))?'
+    patterns = (
+        rf'\bCVSS{version}\s*(?:(?:base\s+)?score\s*)?(?:[:=]|-\s+)?\s*{number}(?!\w|\.\d|\s*/(?!\s*10\b)|\s+(?:base\s+score|score|vector)\b)',
+        rf'(?<![\w.+-])(10\.0+|[0-9]\.[0-9]+)\s*(?:/\s*10(?!\w|\.\d)|{severity})',
+    )
     for pattern in patterns:
         match = re.search(pattern, text, re.I)
         if match:
@@ -48,14 +53,14 @@ def extract_score(entry):
 
 def normalize(entry, feed):
     title = clean(entry.get('title', 'Untitled entry'))
-    summary = clean(entry.get('summary', ''))[:4000]
+    summary = clean(entry.get('summary', ''))
     published = entry.get('published_parsed') or entry.get('updated_parsed')
     stamp = datetime.fromtimestamp(calendar.timegm(published), timezone.utc).isoformat(timespec='seconds') if published else now()
     link = safe_url(entry.get('link', ''))
-    uid = str(entry.get('id') or link or hashlib.sha256((title + summary).encode()).hexdigest())
-    cve = re.search(r'\bCVE-\d{4}-\d{4,}\b', title + ' ' + summary, re.I)
-    return (feed['id'], uid, title, link, summary, stamp, int(not published),
-            extract_score(entry) if feed['kind'] == 'cve' else None, cve.group().upper() if cve else None)
+    uid = str(entry.get('id') or link or hashlib.sha256((title + summary[:4000]).encode()).hexdigest())
+    cve = find_cve_id(title, link, uid, summary)
+    return (feed['id'], uid, title, link, summary[:4000], stamp, int(not published),
+            extract_score(entry) if feed['kind'] == 'cve' else None, cve)
 
 
 @contextmanager
@@ -114,8 +119,18 @@ def ingest(db):
                     db.execute('UPDATE feeds SET last_checked=?,error=? WHERE id=?', (stamp, error, feed['id']))
                 else:
                     db.executemany('''INSERT INTO entries(feed_id,uid,title,link,summary,published,timestamp_inferred,cvss,cve_id)
-                        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(feed_id,uid) DO UPDATE SET
-                        title=excluded.title,link=excluded.link,summary=excluded.summary,cvss=excluded.cvss,cve_id=excluded.cve_id,
+                        WITH incoming(feed_id,uid,title,link,summary,published,timestamp_inferred,cvss,cve_id)
+                        AS (VALUES(?,?,?,?,?,?,?,?,?))
+                        SELECT i.feed_id,i.uid,i.title,i.link,i.summary,i.published,i.timestamp_inferred,
+                               COALESCE(s.score,i.cvss),COALESCE(i.cve_id,previous.cve_id)
+                        FROM incoming i JOIN feeds f ON f.id=i.feed_id
+                        LEFT JOIN entries previous ON previous.feed_id=i.feed_id AND previous.uid=i.uid
+                        LEFT JOIN cve_scores s ON f.kind='cve' AND s.cve_id=COALESCE(i.cve_id,previous.cve_id)
+                        WHERE 1
+                        ON CONFLICT(feed_id,uid) DO UPDATE SET
+                        title=excluded.title,link=excluded.link,summary=excluded.summary,
+                        cvss=CASE WHEN entries.cve_id IS excluded.cve_id THEN COALESCE(excluded.cvss,entries.cvss)
+                                  ELSE excluded.cvss END, cve_id=excluded.cve_id,
                         published=CASE WHEN excluded.timestamp_inferred=0 THEN excluded.published ELSE entries.published END,
                         timestamp_inferred=CASE WHEN excluded.timestamp_inferred=0 THEN 0 ELSE entries.timestamp_inferred END''', entries)
                     db.execute('''UPDATE feeds SET last_checked=?,last_success=?,error=NULL,

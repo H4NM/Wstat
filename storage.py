@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS entries (
  cvss REAL CHECK(cvss BETWEEN 0 AND 10), cve_id TEXT,
  UNIQUE(feed_id, uid)
 );
+CREATE INDEX IF NOT EXISTS entries_cve_id ON entries(cve_id) WHERE cve_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS entries_published ON entries(published DESC);
 CREATE TABLE IF NOT EXISTS keywords (keyword TEXT PRIMARY KEY COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS cve_scores (

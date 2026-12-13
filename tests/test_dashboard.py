@@ -76,6 +76,26 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM entries').fetchone()[0], 1)
         self.assertEqual(self.db.execute('SELECT error FROM feeds LIMIT 1').fetchone()[0], 'Unavailable')
 
+    def test_existing_and_refetched_entries_use_cached_zero_score(self):
+        from nvd import enrich
+
+        cve_id = 'CVE-2026-10001'
+        self.entry(cve_id, 'Saved CVE', 0.0)
+        self.db.execute('UPDATE entries SET cvss=NULL')
+        with patch('nvd.requests.get') as lookup:
+            self.assertEqual(enrich(self.db), 0)
+            lookup.assert_not_called()
+        self.assertEqual(self.db.execute('SELECT cvss FROM entries').fetchone()[0], 0.0)
+
+        def refreshed(feed):
+            entries = [normalize({'id': uid, 'title': cve_id}, feed)
+                       for uid in (cve_id, 'duplicate')] if feed['kind'] == 'cve' else []
+            return feed, entries, None, {}, False
+
+        with patch('collect.fetch', side_effect=refreshed):
+            self.assertEqual(ingest(self.db), 0)
+        self.assertEqual([row[0] for row in self.db.execute('SELECT cvss FROM entries')], [0.0, 0.0])
+
     def test_score_and_link_handling(self):
         self.assertEqual(extract_score({'summary': '<b>CVSS Score:</b> 9.8'}), 9.8)
         self.assertEqual(extract_score({'cvss_score': '10.0'}), 10)
@@ -83,6 +103,50 @@ class DashboardTests(unittest.TestCase):
         entry = normalize({'title': 'Test', 'link': 'javascript:alert(1)'}, {'id': 1, 'kind': 'cve'})
         self.assertEqual(entry[3], '')
         self.assertEqual(entry[6], 1)
+
+    def test_rss_score_boundaries_and_versions(self):
+        for text, expected in (
+            ('CVSS 10.0', 10), ('CVSS score - 9.8', 9.8), ('CVSS v3.1 base score: 0.0', 0),
+            ('CVSS:3.1/AV:N/AC:L', None), ('CVSS 3.1 score unavailable', None),
+            ('1/10 users affected', None), ('CVSS score: 10.5', None), ('-2.0 (HIGH)', None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(extract_score({'summary': text}), expected)
+        self.assertEqual(extract_score({'cvss_version': '3.1', 'cvss_score': '9.8/10'}), 9.8)
+        self.assertIsNone(extract_score({'cvss_score': '-1'}))
+
+    def test_cve_identity_survives_partial_update_and_changes_on_correction(self):
+        first, corrected = 'CVE-2026-1234', 'CVE-2026-1235'
+        self.entry(first, first, 9.8)
+        feed = dict(self.db.execute("SELECT * FROM feeds WHERE kind='cve'").fetchone())
+        for fields, identity, score in (
+            ({'link': 'https://example.com/' + first.lower()}, first, 9.8),
+            ({'summary': 'Revised advisory'}, first, 9.8),
+            ({'title': corrected}, corrected, None),
+        ):
+            with self.subTest(fields=fields):
+                entry = normalize({'id': 'opaque', **fields}, feed)
+                with patch('collect.fetch', side_effect=lambda f: (f, [entry] if f['kind'] == 'cve' else [], None, {}, False)):
+                    self.assertEqual(ingest(self.db), 0)
+                row = self.db.execute("SELECT cve_id,cvss FROM entries WHERE uid='opaque'").fetchone()
+                self.assertEqual(tuple(row), (identity, score))
+        self.assertEqual(normalize({'id': first.lower()}, feed)[-1], first)
+        self.assertEqual(normalize({'summary': 'x ' * 2100 + first}, feed)[-1], first)
+
+    def test_legacy_link_only_id_with_invalid_row_ahead_of_it(self):
+        from nvd import enrich
+
+        self.entry('invalid', 'IIS', None)
+        self.entry('opaque', 'Advisory', None)
+        cve_id = 'CVE-2026-1234'
+        self.db.execute("UPDATE entries SET cve_id=NULL,link=? WHERE uid='opaque'",
+                        ('https://example.org/' + cve_id,))
+
+        with patch('nvd.requests.get') as lookup:
+            lookup.return_value.json.return_value = {'vulnerabilities': []}
+            self.assertEqual(enrich(self.db, limit=1), 0)
+            self.assertEqual(lookup.call_args.kwargs['params'], {'cveId': cve_id})
+        self.assertEqual(self.db.execute("SELECT cve_id FROM entries WHERE uid='opaque'").fetchone()[0], cve_id)
 
     def test_missing_database(self):
         with patch('app.connect', side_effect=__import__('sqlite3').OperationalError('Missing')):
